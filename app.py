@@ -15,7 +15,7 @@ DB_PATH = APP_DIR / "data" / "mobiletrack.sqlite3"
 EMPLOYEES = [
     ("E01", "Aarav Sharma"),
     ("E02", "Maya Patel"),
-    ("E03", "Rohan Mehta"),
+    ("E03", "Aadithya V"),
     ("E04", "Priya Nair"),
     ("E05", "Kabir Singh"),
 ]
