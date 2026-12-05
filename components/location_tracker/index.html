@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 10px 2px; background: transparent; color: #172526; font: 14px system-ui, sans-serif; }
+    .card { border: 1px solid #dce7df; border-radius: 14px; padding: 14px; background: #fff; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .name { font-weight: 700; font-size: 15px; }
+    .status { color: #647675; margin-top: 5px; font-size: 13px; line-height: 1.45; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 7px; background: #9aa8a6; }
+    .dot.on { background: #1a9a71; box-shadow: 0 0 0 4px #e5f4ed; }
+    button { appearance: none; border: 0; border-radius: 10px; padding: 10px 14px; color: white; background: #146d68; font-weight: 700; cursor: pointer; }
+    button.stop { color: #8d3028; background: #f9e9e5; }
+    button:disabled { opacity: .55; cursor: wait; }
+    .note { margin: 10px 0 0; color: #697a78; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="row">
+      <div><div class="name" id="name">Location sharing</div><div class="status" id="status"><span class="dot"></span>Not sharing</div></div>
+      <button id="toggle" type="button">Start sharing</button>
+    </div>
+    <p class="note" id="note">Your location is only collected while sharing is active.</p>
+  </div>
+<script>
+(() => {
+  const KEY_PREFIX = "mobiletrack-v1-";
+  const id = new URLSearchParams(location.search).get("employee") || "team";
+  // Streamlit v1 components pass args in the render message, so state is initialized below.
+  let cfg = { employee_id: "", employee_name: "Employee", ack_seq: 0 };
+  let clientId = "";
+  let seq = 0;
+  let queue = [];
+  let sharing = false;
+  let watchId = null;
+  let heartbeatTimer = null;
+  const nameEl = document.getElementById("name");
+  const statusEl = document.getElementById("status");
+  const noteEl = document.getElementById("note");
+  const toggle = document.getElementById("toggle");
+
+  function post(type, data = {}) {
+    window.parent.postMessage({ isStreamlitMessage: true, type, ...data }, "*");
+  }
+  function saveLocal() {
+    if (!cfg.employee_id) return;
+    localStorage.setItem(KEY_PREFIX + cfg.employee_id, JSON.stringify({ clientId, seq, queue }));
+  }
+  function loadLocal() {
+    if (!cfg.employee_id) return;
+    try {
+      const saved = JSON.parse(localStorage.getItem(KEY_PREFIX + cfg.employee_id) || "{}");
+      clientId = saved.clientId || crypto.randomUUID();
+      seq = Number(saved.seq || 0);
+      queue = Array.isArray(saved.queue) ? saved.queue : [];
+    } catch (_) {
+      clientId = crypto.randomUUID(); seq = 0; queue = [];
+    }
+    queue = queue.filter(event => Number(event.seq) > Number(cfg.ack_seq || 0));
+    saveLocal();
+  }
+  function sendState() {
+    if (!cfg.employee_id || !clientId) return;
+    queue = queue.filter(event => Number(event.seq) > Number(cfg.ack_seq || 0));
+    saveLocal();
+    post("streamlit:setComponentValue", { value: {
+      employee_id: cfg.employee_id,
+      client_id: clientId,
+      online: navigator.onLine,
+      sharing,
+      events: queue.slice(0, 100)
+    }});
+  }
+  function setStatus(message, isOn = sharing) {
+    statusEl.innerHTML = `<span class="dot ${isOn ? "on" : ""}"></span>${message}`;
+    toggle.textContent = sharing ? "Stop sharing" : "Start sharing";
+    toggle.classList.toggle("stop", sharing);
+  }
+  function stopWatch() {
+    if (watchId !== null && navigator.geolocation) navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    sharing = false;
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+    setStatus(navigator.onLine ? "Sharing paused" : "Offline · sharing paused", false);
+    sendState();
+  }
+  function startWatch() {
+    if (!navigator.geolocation) {
+      setStatus("Location is not supported by this browser", false);
+      noteEl.textContent = "Try a recent mobile browser with location services enabled.";
+      return;
+    }
+    if (!window.isSecureContext) {
+      setStatus("Secure connection required", false);
+      noteEl.textContent = "Browser location requires HTTPS (or localhost). Open this app over HTTPS to share location.";
+      return;
+    }
+    sharing = true;
+    setStatus("Requesting location permission…", true);
+    noteEl.textContent = "Keep this page open. Points are saved on this device if connectivity drops.";
+    watchId = navigator.geolocation.watchPosition(position => {
+      seq += 1;
+      queue.push({
+        seq,
+        latitude: position.coords.latitude,
+        longitude: position.coords.longitude,
+        accuracy_m: position.coords.accuracy,
+        recorded_at: new Date(position.timestamp).toISOString()
+      });
+      queue = queue.slice(-1000);
+      saveLocal();
+      setStatus(navigator.onLine ? "Sharing location" : "Offline · points saved on this device", true);
+      sendState();
+    }, error => {
+      const messages = {
+        1: "Location permission was denied",
+        2: "Your device could not determine a location",
+        3: "Location request timed out"
+      };
+      setStatus(messages[error.code] || "Location unavailable", true);
+      noteEl.textContent = "Check browser location permission and device location services. Sharing stays on until you stop it.";
+      sendState();
+    }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 });
+    heartbeatTimer = setInterval(sendState, 15000);
+    sendState();
+  }
+
+  toggle.addEventListener("click", () => sharing ? stopWatch() : startWatch());
+  window.addEventListener("online", () => {
+    setStatus(sharing ? "Back online · uploading saved points" : "Online · sharing paused", sharing);
+    sendState();
+  });
+  window.addEventListener("offline", () => {
+    setStatus(sharing ? "Offline · points saved on this device" : "Offline · sharing paused", sharing);
+  });
+  window.addEventListener("message", event => {
+    const data = event.data;
+    if (!data || data.type !== "streamlit:render" || !data.args) return;
+    cfg = data.args;
+    nameEl.textContent = `${cfg.employee_name || "Employee"} · location sharing`;
+    loadLocal();
+    setStatus(sharing ? "Sharing location" : (navigator.onLine ? "Not sharing" : "Offline · sharing paused"), sharing);
+    post("streamlit:setFrameHeight", { height: 116 });
+    sendState();
+  });
+  post("streamlit:componentReady", { apiVersion: 1 });
+})();
+</script>
+</body>
+</html>
